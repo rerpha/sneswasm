@@ -111,7 +111,7 @@ impl Ppu {
             0x2100 => self.inidisp = v,
             0x2101 => self.obsel = v,
             0x2102 => { self.oam_addr = (self.oam_addr & 0xFF00) | v as u16; self.oam_first = true; }
-            0x2103 => { self.oam_addr = (self.oam_addr & 0x00FF) | ((v as u16 & 1) << 8); self.oam_first = true; }
+            0x2103 => { self.oam_addr = (self.oam_addr & 0x00FF) | ((v as u16 & 0x03) << 8); self.oam_first = true; }
             0x2104 => self.write_oam(v),
             0x2105 => {
                 self.bgmode = v & 0x07;
@@ -334,11 +334,12 @@ impl Ppu {
                 if bi == 5 { // OBJ marker
                     let p = obj_pri[x] as usize;
                     if obj_valid[x] && (pri as usize) == p {
-                        chosen_color = self.cgram_color(obj_color[x] | 0x80);
+                        chosen_color = self.cgram_color(obj_color[x]);
                         break;
                     }
                     continue;
                 }
+                if self.tm & (1 << bi) == 0 { continue; } // BG not on the main screen
                 if bg_valid[bi][x] && bg_pri[bi][x] == pri {
                     let depth = self.bg_depth(mode, bi, pri);
                     if depth > chosen_depth {
@@ -347,13 +348,13 @@ impl Ppu {
                     }
                 }
             }
-            // brightness
+            // brightness (INIDISP bits 0-3): 0 = black, 15 = full.
             let bright = (self.inidisp & 0x0F) as u16;
             let mut c = chosen_color;
             if bright < 15 {
-                let scale = |v: u16, s: u16| ((v * s + 8) >> 4) & if v != 0 { 0x1F } else { 0 };
+                let scale = |v: u16| (v * bright) / 15;
                 let r = c & 0x1F; let g = (c >> 5) & 0x1F; let b = (c >> 10) & 0x1F;
-                c = scale(r, bright) | (scale(g, bright) << 5) | (scale(b, bright) << 10);
+                c = scale(r) | (scale(g) << 5) | (scale(b) << 10);
             }
             self.pixels[row + x] = c;
         }
@@ -566,77 +567,57 @@ impl Ppu {
 
     // -------------------------------------------------- sprites (OBJ)
     fn render_obj_line(&self, line: u32, color: &mut [u8; 256], pri: &mut [u8; 256], valid: &mut [bool; 256]) {
-        let base_size_sel = self.obsel & 0x07;
-        let name_sel = ((self.obsel >> 1) & 0x03) as usize;
-        let obj_name_base = ((self.obsel & 0x07) as usize) << 13; // word addr
-        let _ = (base_size_sel, name_sel);
-        let obj_tile_base = ((self.obsel >> 1) & 7) as usize * 0x1000;
-        let _ = obj_tile_base;
+        // OBSEL: bits 0-2 = global OBJ size; the character (tile) data base is in
+        // 8 KB units (bits 3-5 of OBSEL). All objects share the one selected size.
         let sizes: [(u32, u32); 8] = [
             (8, 8), (8, 16), (8, 32), (16, 16), (16, 32), (32, 32), (16, 8), (32, 8),
         ];
-        // OBSEL bits: bit0-1 = size, bit1-3 = name select (tile base), bit4-6 = name base
-        let size_idx = (self.obsel & 0xE0) >> 5;
-        let (tw, th) = sizes[size_idx as usize];
-        let tile_base = ((self.obsel & 0x0F) as usize) << 13; // word address base for OBJ tiles
+        let size_idx = (self.obsel & 0x07) as usize;
+        let (sw, sh) = sizes[size_idx];
+        let tile_base = (((self.obsel >> 3) & 0x07) as usize) << 13; // 8KB units, byte addr
+        let tiles_per_row: usize = 16; // OBJ tile grid is 16 tiles wide per row in VRAM
 
-        // 32 sprites per line max, 34 tiles. We track first-found per pixel.
-        let mut sprites_on_line = 0u32;
+        // Up to 32 objects per scanline; first-found wins per pixel (frontmost in OAM).
+        let mut on_line = 0u32;
         for i in 0..128usize {
-            if sprites_on_line >= 32 { break; }
+            if on_line >= 32 { break; }
             let o = i * 4;
-            let x = self.oam[o] as u32 | (((self.oam_hi[i / 4] >> ((i % 4) * 2)) & 1) as u32) << 8;
+            let hi = self.oam_hi[i >> 2];
+            let x = self.oam[o] as u32 | ((((hi >> ((i & 3) * 2)) & 1) as u32) << 8);
             let y = self.oam[o + 1] as u32;
-            let tile = self.oam[o + 2] as u32;
+            let base_tile = self.oam[o + 2] as usize;
             let attr = self.oam[o + 3];
-            let (sw, sh) = sizes[((attr >> 5) & 7) as usize];
-            let _ = (tw, th);
-            let mut py = line.wrapping_sub(y);
-            if y <= 0x80 { py = line.wrapping_sub(y); } else { /* negative coord */ py = (line as i32 - y as i32 + 256) as u32; }
-            if py < sh {
-                sprites_on_line += 1;
-            } else {
+            // 8-bit Y wrap so sprites partially above the top of the screen render.
+            let py = (line.wrapping_sub(y)) & 0xFF;
+            if py >= sh {
                 continue;
             }
-            let _ = sw;
+            on_line += 1;
             let priority = (attr >> 4) & 3;
-            let palette = (attr & 0x0E) << 3; // palette select (* 16 in CGRAM)
+            // OBJ palettes occupy CGRAM 128..255: 8 palettes of 16 colours.
+            let pal_base = 128u16 + ((attr & 0x0F) as u16) * 16;
             let flip_x = attr & 0x40 != 0;
             let flip_y = attr & 0x80 != 0;
-            let mut ry = py;
-            if flip_y { ry = sh - 1 - py; }
+            let ry = if flip_y { sh - 1 - py } else { py };
             for col in 0..sw {
-                let sx = x.wrapping_add(col) & 0x1FF;
-                if sx >= 256 { continue; }
-                let mut rx = col;
-                if flip_x { rx = sw - 1 - col; }
-                // 4bpp sprite tiles, 8x8; tile index for 16-wide: 2 tiles per row
-                let tile_x = (rx / 8) as usize;
-                let tile_y = (ry / 8) as usize;
-                let tile_num = (tile as usize & 0x1FF) + tile_x + tile_y * (sw as usize / 8);
+                let sx = (x.wrapping_add(col)) & 0x1FF;
+                if sx >= 256 {
+                    continue;
+                }
+                let rx = if flip_x { sw - 1 - col } else { col };
+                let tcol = (rx / 8) as usize;
+                let trow = (ry / 8) as usize;
+                let tile_num = base_tile + tcol + trow * tiles_per_row;
                 let pcx = (rx & 7) as usize;
                 let pcy = (ry & 7) as usize;
-                let cidx = self.decode_obj_pixel(tile_base, tile_num, pcx, pcy);
-                if cidx != 0 {
-                    if !valid[sx as usize] {
-                        color[sx as usize] = (palette + cidx as u8) | 0x80;
-                        pri[sx as usize] = priority;
-                        valid[sx as usize] = true;
-                    }
+                let cidx = self.decode_pixel(4, tile_base, tile_num, pcx, pcy);
+                if cidx != 0 && !valid[sx as usize] {
+                    color[sx as usize] = (pal_base + cidx as u16) as u8;
+                    pri[sx as usize] = priority;
+                    valid[sx as usize] = true;
                 }
             }
         }
-    }
-
-    fn decode_obj_pixel(&self, tile_base: usize, tile: usize, x: usize, y: usize) -> u32 {
-        let bytes_per_tile = 64; // 4bpp: 8x8, 32 bytes? Actually 4bpp tile = 32 bytes = 16 words
-        let off = tile_base + tile * 32 + y * 2; // 2 bytes per row (4 bitplanes packed 2 planes/2 bytes)
-        let plane0 = if off < self.vram.len() { self.vram[off] } else { 0 };
-        let plane1 = if off + 1 < self.vram.len() { self.vram[off + 1] } else { 0 };
-        let plane2 = if off + 16 < self.vram.len() { self.vram[off + 16] } else { 0 };
-        let plane3 = if off + 17 < self.vram.len() { self.vram[off + 17] } else { 0 };
-        let bit = |p: u8, x: usize| -> u32 { ((p >> (7 - x)) & 1) as u32 };
-        bit(plane0, x) | (bit(plane1, x) << 1) | (bit(plane2, x) << 2) | (bit(plane3, x) << 3)
     }
 
     pub fn render_display(&self, out: &mut Vec<u8>, lines: u32) -> (u32, u32) {
