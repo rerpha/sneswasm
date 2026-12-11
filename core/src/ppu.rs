@@ -184,7 +184,6 @@ impl Ppu {
 
     pub fn read(&mut self, reg: u16, vblank: bool, hblank: bool, even: bool, hcount: u32, vcount: u32) -> u8 {
         match reg {
-            0x2134 => (self.m7[0] as i32 & 0xFF) as u8, // MPYL (multiply result low) — 5A22, but mapped here on some docs; placeholder
             0x2139 => {
                 // VMDATALREAD: returns the low byte of the word at VMADD.
                 let lo = self.vram[(self.vmadd as usize * 2) % self.vram.len()];

@@ -223,10 +223,6 @@ impl Bus {
                 self.wram_addr = self.wram_addr.wrapping_add(1);
                 v
             }
-            0x2134..=0x2137 => {
-                let hblank = self.hcounter < 248 || self.hcounter >= 1096;
-                self.ppu.read(reg, self.in_vblank, hblank, self.even_frame, self.hcounter, self.vcounter)
-            }
             0x2181 => (self.wram_addr & 0xFF) as u8,
             0x2182 => ((self.wram_addr >> 8) & 0xFF) as u8,
             0x2183 => ((self.wram_addr >> 16) & 0x01) as u8,
@@ -256,30 +252,6 @@ impl Bus {
             0x2181 => self.wram_addr = (self.wram_addr & !0xFF) | v as u32,
             0x2182 => self.wram_addr = (self.wram_addr & !0xFF00) | ((v as u32) << 8),
             0x2183 => self.wram_addr = (self.wram_addr & !0x010000) | (((v & 1) as u32) << 16),
-            0x2200 => {
-                // multiplication write
-                self.wrmpya = v;
-            }
-            0x2202 => {
-                // multiply: wrmpya * v
-                self.rdmpy = (self.wrmpya as u32).wrapping_mul(v as u32) & 0xFFFF;
-            }
-            0x2203 | 0x2204 => {
-                // division dividend low/high
-                if reg == 0x2203 { self.wrdivl = (self.wrdivl & 0xFF00) | v as u16; }
-                else { self.wrdivl = (self.wrdivl & 0x00FF) | ((v as u16) << 8); }
-            }
-            0x2205 => {
-                // divide wrdivl / v (8-bit divisor)
-                let d = v as u16;
-                if d != 0 {
-                    self.rdmpy = (self.wrdivl / d) as u32;
-                    self.rddiv = self.wrdivl % d;
-                } else {
-                    self.rdmpy = 0xFFFF;
-                    self.rddiv = self.wrdivl;
-                }
-            }
             0x4200 => {
                 // NMITIME: NMI enable, H/V timer IRQ enable, auto-joypad
                 self.nmi_enabled = v & 0x80 != 0;
@@ -292,8 +264,9 @@ impl Bus {
             0x4201 => {} // IO port (write-only)
             0x4202 => self.wrmpya = v, // WRMPYA / multiplicand A
             0x4203 => {
-                // multiplicand B written -> product ready
-                self.rdmpy = (self.wrmpya as u32).wrapping_mul(v as u32) & 0xFFFF;
+                // multiplicand B written -> 16-bit product ready at 0x4216/0x4217
+                // (RDMPYL/H), the same register that holds the divide remainder.
+                self.rddiv = (self.wrmpya as u16).wrapping_mul(v as u16);
             }
             0x4204 => self.wrdivl = (self.wrdivl & 0xFF00) | v as u16, // WRDIVL
             0x4205 => self.wrdivl = (self.wrdivl & 0x00FF) | ((v as u16) << 8), // WRDIVH
@@ -301,8 +274,8 @@ impl Bus {
                 self.wrdivh = v;
                 let d = v as u16;
                 if d != 0 {
-                    self.rdmpy = (self.wrdivl / d) as u32;
-                    self.rddiv = self.wrdivl % d;
+                    self.rdmpy = (self.wrdivl / d) as u32; // quotient -> 0x4214/0x4215
+                    self.rddiv = self.wrdivl % d;             // remainder -> 0x4216/0x4217
                 } else {
                     self.rdmpy = 0xFFFF;
                     self.rddiv = self.wrdivl;
@@ -340,11 +313,12 @@ impl Bus {
                 v
             }
             0x4212 => {
-                // HVBJOY: bit 7 = vblank, bit 6 = hblank, bit 0 = auto-joypad busy
+                // HVBJOY: bit 7 = vblank, bit 6 = hblank, bit 0 = auto-joypad busy.
+                // hcounter is in master cycles; ~1024 (256 dots * 4) are visible.
                 let vblank = if self.in_vblank { 0x80 } else { 0 };
-                let hblank = if self.hcounter < 248 || self.hcounter >= 1096 { 0x40 } else { 0 }; // approximate
+                let hblank = if self.hcounter >= 1024 { 0x40 } else { 0 };
                 let autojoy = if self.autojoy_busy { 0x01 } else { 0 };
-                vblank | hblank | autojoy | (if self.autojoy_done { 0 } else { 0 })
+                vblank | hblank | autojoy
             }
             0x4213 => 0, // IO port read
             0x4214 => (self.rdmpy & 0xFF) as u8,     // RDIVL
