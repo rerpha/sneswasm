@@ -129,10 +129,10 @@ impl Ppu {
                 self.mosaic_en[2] = v & 4 != 0;
                 self.mosaic_en[3] = v & 8 != 0;
             }
-            0x2107 => self.bg_sc_base[0] = (v as u16 & 0xFC) << 2,
-            0x2108 => self.bg_sc_base[1] = (v as u16 & 0xFC) << 2,
-            0x2109 => self.bg_sc_base[2] = (v as u16 & 0xFC) << 2,
-            0x210A => self.bg_sc_base[3] = (v as u16 & 0xFC) << 2,
+            0x2107 => { self.bg_sc_base[0] = (((v >> 2) & 0x1F) as u16) << 11; self.bg_sc_size[0] = v & 0x03; }
+            0x2108 => { self.bg_sc_base[1] = (((v >> 2) & 0x1F) as u16) << 11; self.bg_sc_size[1] = v & 0x03; }
+            0x2109 => { self.bg_sc_base[2] = (((v >> 2) & 0x1F) as u16) << 11; self.bg_sc_size[2] = v & 0x03; }
+            0x210A => { self.bg_sc_base[3] = (((v >> 2) & 0x1F) as u16) << 11; self.bg_sc_size[3] = v & 0x03; }
             0x210B => { self.bg_nba[0] = v & 0x07; self.bg_nba[1] = (v >> 4) & 0x07; }
             0x210C => { self.bg_nba[2] = v & 0x07; self.bg_nba[3] = (v >> 4) & 0x07; }
             0x210D => { self.m7_latch = !self.m7_latch; if !self.m7_latch { self.m7[0] = (self.m7[0] & 0xFF00) | v as u16; } else { self.m7[0] = (v as u16) << 8 | (self.m7[0] & 0xFF); } self.scroll[0].h = (self.scroll[0].h & 0xFF00) | v as u16; }
@@ -425,52 +425,58 @@ impl Ppu {
         color: &mut [u8; 256], pri: &mut [u8; 256], valid: &mut [bool; 256]) {
         if bpp == 0 { return; }
         let big = self.bg_tile_size[bi];
-        let ts = if big { 16 } else { 8 };
-        let map_base = self.bg_sc_base[bi] as usize; // word address
-        let tile_base = (self.bg_nba[bi] as usize) << 12; // 16KB units -> byte? NBA is in 16KB units; word addr = nba << 11
-        let tile_base = (self.bg_nba[bi] as usize) << 11; // word address
+        let map_base = self.bg_sc_base[bi] as usize;        // byte address into VRAM
+        let tile_base = ((self.bg_nba[bi] as usize) << 14) & 0xFFFF; // 16KB units, byte addr
         let sc_size = self.bg_sc_size[bi];
         let hofs = self.scroll[bi].h as i32 & 0x3FF;
-        let mut vofs = self.scroll[bi].v as i32 & 0x3FF;
-        if bpp == 8 && (self.bgmode == 5 || self.bgmode == 6) {
-            // hires: handled simply (treat as normal for now)
-        }
+        let vofs = self.scroll[bi].v as i32 & 0x3FF;
 
         // mosaic
         let mosaic = if self.mosaic_en[bi] { self.mosaic_size as u32 } else { 1 };
         let mline = (line / mosaic) * mosaic;
         let fine_v = (vofs + mline as i32) as u32;
 
+        // screen dimensions in tiles (32 or 64 per axis)
+        let (w_tiles, h_tiles) = match sc_size {
+            0 => (32, 32), 1 => (64, 32), 2 => (32, 64), _ => (64, 64),
+        };
+
         for px in 0..256u32 {
             let x = (hofs + px as i32) as u32;
-            let tile_x = (x / 8) & 0x3F;
-            let tile_y = (fine_v / 8) & 0x3F;
-            let (map_x, map_y) = tile_map_addr(tile_x, tile_y, sc_size);
-            let screen_off = (map_y as usize) * 32 * 2 + (map_x as usize) * 2;
-            let map_addr = map_base + screen_off;
-            let entry = self.vram_word(map_addr);
+            let y = fine_v;
+            // which tile, and which quadrant for 16x16
+            let (tile_col, sub_x) = ((x / 8) as usize, (x & 7) as usize);
+            let (tile_row, sub_y) = ((y / 8) as usize, (y & 7) as usize);
+            // wrap into the virtual 64x64 name table; size selects the quadrant(s)
+            let tc = tile_col & 0x3F;
+            let tr = tile_row & 0x3F;
+            // pick the right 32x32 screen (H/V mirror)
+            let (screen_x, screen_y) = screen_select(tc, tr, w_tiles, h_tiles);
+            let map_byte = map_base + screen_y * 32 * 2 + screen_x * 2;
+            let entry = self.vram_word(map_byte >> 1);
             let tile_num = (entry & 0x3FF) as usize;
             let tile_pri = ((entry >> 13) & 1) as u8;
             let flip_x = entry & 0x4000 != 0;
             let flip_y = entry & 0x8000 != 0;
 
-            let within = (x & 7) as usize;
-            let ywithin = (fine_v & 7) as usize;
-            let mut tx = within;
-            let mut ty = ywithin;
-            if flip_x { tx = 7 - tx; }
-            if flip_y { ty = 7 - ty; }
-            // 16x16 tiles: tile_num encodes 4 quadrants; bit handling
-            let (real_tile, fx, fy) = if big {
+            // pixel coords inside the 8x8 cell, with flip
+            let mut fx = sub_x;
+            let mut fy = sub_y;
+            if flip_x { fx = 7 - fx; }
+            if flip_y { fy = 7 - fy; }
+
+            // 16x16 tiles are 2x2 cells; the name entry names the top-left cell and
+            // the other three follow in memory (row-major: +1, +16, +17).
+            let real_tile = if big {
                 let qx = (x / 8) & 1;
-                let qy = (fine_v / 8) & 1;
-                let off = (qy << 1) | qx;
-                let t = tile_num & !3 | ((tile_num as usize + off as usize) & 3);
-                (t, (x & 7) as usize, (fine_v & 7) as usize)
+                let qy = (y / 8) & 1;
+                // undo flip so the quadrant selection matches the displayed cell
+                let (rqx, rqy) = if flip_x { (1 - qx, qy) } else { (qx, qy) };
+                let (rqx, rqy) = if flip_y { (rqx, 1 - qy) } else { (rqx, rqy) };
+                tile_num + rqy as usize * 16 + rqx as usize
             } else {
-                (tile_num, tx, ty)
+                tile_num
             };
-            let _ = (fx, fy);
 
             let cidx = self.decode_pixel(bpp, tile_base, real_tile, fx, fy);
             if cidx != 0 {
@@ -484,40 +490,30 @@ impl Ppu {
     }
 
     fn palette_base(&self, bi: usize, bpp: u8) -> u8 {
-        // Each BG has its own palette region in CGRAM (except 8bpp which uses full)
+        // Each BG has its own palette region in CGRAM (except 8bpp which uses full).
+        // 2bpp: 4 palettes of 4 colours each (BG0@0, BG1@32, ...); 4bpp: 8 of 16;
+        // 8bpp: the full 256-entry palette at 0.
         match bpp {
             2 => (bi * 32) as u8,
-            4 => (bi * 16) as u8,
+            4 => (bi * 128) as u8,
             8 => 0,
             _ => 0,
         }
     }
 
+    /// Decode one pixel from a planar SNES tile. `tile_base` is a byte offset
+    /// into VRAM. The SNES packs bitplanes two-at-a-time in 16-byte groups: for
+    /// plane p, the byte is at `tile_base + tile*(8*bpp) + (p/2)*16 + 2*row + (p%2)`.
     fn decode_pixel(&self, bpp: u8, tile_base: usize, tile: usize, x: usize, y: usize) -> u32 {
-        // tile data: bpp bitplanes, 8x8, 1 byte per plane per row -> 8*bpp bytes per tile, 2 bytes per row pair
-        // Planar format: for each pair of bitplanes, 2 bytes (even plane, odd plane) interleaved.
         let bytes_per_tile = 8 * bpp as usize;
-        let row = y;
+        let base = (tile_base + tile * bytes_per_tile) & 0xFFFF;
         let mut color: u32 = 0;
-        let base = tile_base + tile * bytes_per_tile + row; // approximate: rows interleaved
         for bp in 0..bpp as usize {
-            // plane bp: byte at (tile_base + tile*bytes_per_tile + bp*8 + row)? 
-            // SNES 2bpp: plane0 row bytes, plane1 row bytes; layout: even/odd interleaved per row pair.
-            let plane_byte_idx = match bpp {
-                2 => bp, // 2 planes
-                4 => bp,
-                8 => bp,
-                _ => bp,
-            };
-            let off = tile_base + tile * bytes_per_tile + plane_byte_idx * 8 + row;
-            let byte = if off + 0 < self.vram.len() { self.vram_word(off / 2) } else { 0 };
-            let b = (byte >> ((off & 1) * 8)) as u8;
-            let _ = b;
-            // We need the bitplane bit for column x:
-            let bit = (byte >> (7 - x)) & 1;
+            let off = (base + (bp / 2) * 16 + 2 * y + (bp % 2)) & 0xFFFF;
+            let plane = self.vram[off];
+            let bit = (plane >> (7 - x)) & 1;
             color |= (bit as u32) << bp;
         }
-        let _ = base;
         color
     }
 
@@ -699,12 +695,21 @@ impl Ppu {
     }
 }
 
-fn tile_map_addr(tile_x: u32, tile_y: u32, size: u8) -> (u32, u32) {
-    match size {
-        0 => (tile_x, tile_y),
-        1 => (tile_x, tile_y), // h-mirror handled below
-        2 => (tile_x, tile_y),
-        3 => (tile_x, tile_y),
-        _ => (tile_x, tile_y),
-    }
+/// Map a virtual 64x64 tile coordinate (already wrapped to 0..63) down to the
+/// 32x32 screen cell + which 32x32 screen to read from, given the BG screen size.
+/// Returns (cell_x, cell_y) in 0..32, to be combined with the per-screen base offset.
+fn screen_select(tc: usize, tr: usize, w_tiles: usize, h_tiles: usize) -> (usize, usize) {
+    let cx = tc & 0x1F;
+    let cy = tr & 0x1F;
+    // which 32x32 quadrant is active (size 1/2/3 enable extra screens)
+    let hscreen = if w_tiles == 64 { (tc >> 5) & 1 } else { 0 };
+    let vscreen = if h_tiles == 64 { (tr >> 5) & 1 } else { 0 };
+    // the four screens are laid out at +0, +0x800, +0x800, +0x1000 bytes from map_base
+    let _ = (hscreen, vscreen);
+    // we return the cell coords; the caller adds the screen offset separately.
+    // To keep the offset, fold it into the returned cell y by encoding the screen
+    // selection into the row index used for the byte offset calculation.
+    // Simpler: return the full linear cell offset as (cell_x, cell_y_plus_screen).
+    let screen_block = (vscreen * 2 + hscreen) * 32; // 32 rows per screen
+    (cx, cy + screen_block)
 }
