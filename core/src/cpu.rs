@@ -794,7 +794,9 @@ impl Cpu {
             0x18 => self.set_flag(FLAG_C, false), // CLC
             0x19 => { let (ea, c) = self.am_abs_y(bus); self.pcross(bus, c); let v = self.rd_m(bus, ea); self.ora_v(v); }
             0x1A => self.inc_a(), // INA
-            0x1B => self.sp = self.a_val(), // TCS
+            0x1B => { // TCS: stack pointer is 16-bit in native, 8-bit (page 01) in emulation.
+                self.sp = if self.e { (self.a & 0xFF) | 0x0100 } else { self.a };
+            }
             0x1C => { let ea = self.am_abs(bus); self.trb_m(bus, ea); }
             0x1D => { let (ea, c) = self.am_abs_x(bus); self.pcross(bus, c); let v = self.rd_m(bus, ea); self.ora_v(v); }
             0x1E => { let (ea, _) = self.am_abs_x(bus); self.rmw(bus, ea, |c, v| c.asl_v(v)); }
@@ -843,7 +845,10 @@ impl Cpu {
             0x38 => self.set_flag(FLAG_C, true), // SEC
             0x39 => { let (ea, c) = self.am_abs_y(bus); self.pcross(bus, c); let v = self.rd_m(bus, ea); self.and_v(v); }
             0x3A => self.dec_a(), // DEA
-            0x3B => { self.a = self.store_a(self.sp); let av = self.a_val(); self.set_nz_m(av); } // TSC
+            0x3B => { // TSC: always transfers the full SP; size depends on E, not M.
+                if self.e { self.set_al(self.sp as u8); self.set_nz8(self.sp as u8); }
+                else { self.a = self.sp; self.set_nz16(self.sp); }
+            }
             0x3C => { let (ea, c) = self.am_abs_x(bus); self.pcross(bus, c); self.bit_m(bus, ea); }
             0x3D => { let (ea, c) = self.am_abs_x(bus); self.pcross(bus, c); let v = self.rd_m(bus, ea); self.and_v(v); }
             0x3E => { let (ea, _) = self.am_abs_x(bus); self.rmw(bus, ea, |c, v| c.rol_v(v)); }
@@ -884,7 +889,7 @@ impl Cpu {
             0x58 => self.set_flag(FLAG_I, false), // CLI
             0x59 => { let (ea, c) = self.am_abs_y(bus); self.pcross(bus, c); let v = self.rd_m(bus, ea); self.eor_v(v); }
             0x5A => self.push_idx(bus, self.y_val(), self.x8()), // PHY
-            0x5B => { self.d = self.a_val(); let d = self.d; self.set_nz16(d); } // TCD
+            0x5B => { self.d = self.a; self.set_nz16(self.d); } // TCD: always 16-bit
             0x5C => { let a = self.fetch24(bus); self.pc = a as u16; self.k = (a >> 16) as u8; } // JML abs long
             0x5D => { let (ea, c) = self.am_abs_x(bus); self.pcross(bus, c); let v = self.rd_m(bus, ea); self.eor_v(v); }
             0x5E => { let (ea, _) = self.am_abs_x(bus); self.rmw(bus, ea, |c, v| c.lsr_v(v)); }
@@ -930,7 +935,7 @@ impl Cpu {
             0x78 => self.set_flag(FLAG_I, true), // SEI
             0x79 => { let (ea, c) = self.am_abs_y(bus); self.pcross(bus, c); self.adc(bus, ea); }
             0x7A => self.pull_idx(bus, false), // PLY
-            0x7B => { self.a = self.store_a(self.d); let d = self.d; self.set_nz16(d); } // TDC
+            0x7B => { self.a = self.d; self.set_nz16(self.d); } // TDC: always 16-bit
             0x7C => { // JMP (abs,X)
                 let a = self.fetch16(bus);
                 let ptr = ((self.k as u32) << 16 | a as u32).wrapping_add(self.x_val() as u32);
@@ -985,9 +990,9 @@ impl Cpu {
             0xA5 => { let ea = self.am_dp(bus); let v = self.rd_m(bus, ea); self.a = self.store_a(v); let av = self.a_val(); self.set_nz_m(av); } // LDA dp
             0xA6 => { let ea = self.am_dp(bus); let v = self.rd_idx(bus, ea); self.set_x(v); let xv = self.x_val(); self.set_nz_idx(xv); } // LDX dp
             0xA7 => { let ea = self.am_dp_ind_long(bus); let v = self.rd_m(bus, ea); self.a = self.store_a(v); let av = self.a_val(); self.set_nz_m(av); }
-            0xA8 => { let v = self.a_val(); self.set_y(v); let yv = self.y_val(); self.set_nz_idx(yv); } // TAY
+            0xA8 => { self.set_y(self.a); let yv = self.y_val(); self.set_nz_idx(yv); } // TAY: read full A, size by X
             0xA9 => { let v = self.fetch_m(bus); self.a = self.store_a(v); let av = self.a_val(); self.set_nz_m(av); } // LDA #imm
-            0xAA => { let v = self.a_val(); self.set_x(v); let xv = self.x_val(); self.set_nz_idx(xv); } // TAX
+            0xAA => { self.set_x(self.a); let xv = self.x_val(); self.set_nz_idx(xv); } // TAX: read full A, size by X
             0xAB => { self.db = self.pop8(bus); let db = self.db; self.set_nz8(db); } // PLB
             0xAC => { let ea = self.am_abs(bus); let v = self.rd_idx(bus, ea); self.set_y(v); let yv = self.y_val(); self.set_nz_idx(yv); } // LDY abs
             0xAD => { let ea = self.am_abs(bus); let v = self.rd_m(bus, ea); self.a = self.store_a(v); let av = self.a_val(); self.set_nz_m(av); } // LDA abs
