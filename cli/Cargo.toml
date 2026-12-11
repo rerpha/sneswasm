@@ -1,0 +1,15 @@
+[package]
+name = "sneswasm-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/rerpha/sneswasm"
+description = "Headless runner for sneswasm"
+
+[[bin]]
+name = "sneswasm-run"
+path = "src/main.rs"
+
+[dependencies]
+sneswasm-core = { path = "../core" }
+png = "0.17"

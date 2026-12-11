@@ -1,0 +1,23 @@
+{
+  "name": "sneswasm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Super Nintendo emulator in Rust/WebAssembly, running in the browser",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rerpha/sneswasm.git"
+  },
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && wasm-pack build web --release --target web --no-typescript --no-pack --out-dir ../dist/pkg && node tools/copy-static.mjs",
+    "serve": "node tools/serve.mjs dist 8080",
+    "test": "cargo test --workspace --release",
+    "test:e2e": "node web/e2e/test.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.49.1",
+    "wasm-pack": "^0.15.1"
+  }
+}
