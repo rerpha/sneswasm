@@ -113,10 +113,12 @@ impl Cart {
 
     // -------------------------------------------------- LoROM
     fn read_lorom(&self, bank: u8, lo: u16) -> u8 {
-        // SRAM: banks 0x70-0x7D (and fast mirror 0xF0-0xFD), 0x0000-0x7FFF
+        // SRAM: banks 0x70-0x7D (and fast mirror 0xF0-0xFD), 0x0000-0x7FFF. Larger
+        // SRAM spans consecutive banks; fold both mirror ranges with (bank & 0x0F).
         if (0x70..=0x7D).contains(&bank) || (0xF0..=0xFD).contains(&bank) {
             if lo < 0x8000 && !self.sram.is_empty() {
-                return self.sram[(lo as usize) & (self.sram.len() - 1)];
+                let off = ((bank & 0x0F) as usize) * 0x8000 + lo as usize;
+                return self.sram[off & (self.sram.len() - 1)];
             }
         }
         // ROM: 0x8000-0xFFFF in all banks except 7E/7F (handled by bus).
@@ -126,21 +128,22 @@ impl Cart {
     fn write_lorom(&mut self, bank: u8, lo: u16, v: u8) {
         if (0x70..=0x7D).contains(&bank) || (0xF0..=0xFD).contains(&bank) {
             if lo < 0x8000 && !self.sram.is_empty() {
-                let off = (lo as usize) & (self.sram.len() - 1);
-                self.sram[off] = v;
+                let off = ((bank & 0x0F) as usize) * 0x8000 + lo as usize;
+                let n = self.sram.len(); self.sram[off & (n - 1)] = v;
                 self.dirty = true;
                 return;
             }
         }
-        // writing to ROM area is ignored
     }
 
     // -------------------------------------------------- HiROM
     fn read_hirom(&self, bank: u8, lo: u16) -> u8 {
-        // SRAM: banks 0x30-0x3F (and 0xB0-0xBF mirror), 0x6000-0x7FFF
+        // SRAM: banks 0x30-0x3F (and 0xB0-0xBF mirror), 0x6000-0x7FFF (2 KB per bank).
+        // Fold the mirror with (bank & 0x0F); larger SRAM spans consecutive banks.
         if (0x30..=0x3F).contains(&bank) || (0xB0..=0xBF).contains(&bank) {
             if (0x6000..=0x7FFF).contains(&lo) && !self.sram.is_empty() {
-                return self.sram[((lo - 0x6000) as usize) & (self.sram.len() - 1)];
+                let off = ((bank & 0x0F) as usize) * 0x2000 + (lo - 0x6000) as usize;
+                return self.sram[off & (self.sram.len() - 1)];
             }
         }
         let rom_off = ((bank as usize & 0x3F) * 0x10000) + (lo as usize);
@@ -149,8 +152,8 @@ impl Cart {
     fn write_hirom(&mut self, bank: u8, lo: u16, v: u8) {
         if (0x30..=0x3F).contains(&bank) || (0xB0..=0xBF).contains(&bank) {
             if (0x6000..=0x7FFF).contains(&lo) && !self.sram.is_empty() {
-                let off = ((lo - 0x6000) as usize) & (self.sram.len() - 1);
-                self.sram[off] = v;
+                let off = ((bank & 0x0F) as usize) * 0x2000 + (lo - 0x6000) as usize;
+                let n = self.sram.len(); self.sram[off & (n - 1)] = v;
                 self.dirty = true;
                 return;
             }
