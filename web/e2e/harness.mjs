@@ -1,5 +1,5 @@
 // E2E harness: serves dist/ and drives a headless Chromium via playwright-core.
-import { serve } from '../tools/serve.mjs';
+import { serve } from '../../tools/serve.mjs';
 
 export async function harness({ port = 0 } = {}) {
   const { chromium } = await import('playwright-core');
