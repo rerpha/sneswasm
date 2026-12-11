@@ -186,17 +186,14 @@ impl Ppu {
         match reg {
             0x2134 => (self.m7[0] as i32 & 0xFF) as u8, // MPYL (multiply result low) — 5A22, but mapped here on some docs; placeholder
             0x2139 => {
-                // VMDATAL
-                if self.vram_latched { self.vram_latched = false; (self.vram_latch & 0xFF) as u8 }
-                else {
-                    let lo = self.vram[self.vmadd as usize * 2];
-                    self.advance_vmadd();
-                    lo
-                }
+                // VMDATALREAD: returns the low byte of the word at VMADD.
+                let lo = self.vram[(self.vmadd as usize * 2) % self.vram.len()];
+                if self.vmain & 0x80 != 0 { self.advance_vmadd(); }
+                lo
             }
             0x213A => {
-                let hi = if self.vram_latched { let h = (self.vram_latch >> 8) as u8; self.vram_latched = false; h }
-                    else { let h = self.vram[self.vmadd as usize * 2 + 1]; self.advance_vmadd(); h };
+                let hi = self.vram[((self.vmadd as usize * 2) + 1) % self.vram.len()];
+                if self.vmain & 0x80 == 0 { self.advance_vmadd(); }
                 hi
             }
             0x213B => {
@@ -231,18 +228,19 @@ impl Ppu {
         let inc: u16 = match self.vmain & 0x03 {
             0 => 1, 1 => 32, 2 => 128, 3 => 128, _ => 1,
         };
-        self.vmadd = self.vmadd.wrapping_add(if self.vmain & 0x80 != 0 { inc * 2 } else { inc });
-        self.vmadd &= 0x7FFF;
+        self.vmadd = self.vmadd.wrapping_add(inc) & 0x7FFF;
     }
     fn write_vram_lo(&mut self, v: u8) {
         let a = (self.vmadd as usize) * 2;
         if a < self.vram.len() { self.vram[a] = v; }
-        if self.vmain & 0x80 == 0 { self.advance_vmadd(); }
+        // VMAIN bit7=1: increment after the LOW byte (0x2118).
+        if self.vmain & 0x80 != 0 { self.advance_vmadd(); }
     }
     fn write_vram_hi(&mut self, v: u8) {
         let a = (self.vmadd as usize) * 2 + 1;
         if a < self.vram.len() { self.vram[a] = v; }
-        self.advance_vmadd();
+        // VMAIN bit7=0: increment after the HIGH byte (0x2119).
+        if self.vmain & 0x80 == 0 { self.advance_vmadd(); }
     }
     fn write_cgram(&mut self, v: u8) {
         if !self.cg_latch {

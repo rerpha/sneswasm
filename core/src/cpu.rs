@@ -244,7 +244,9 @@ impl Cpu {
     fn branch16(&mut self, bus: &mut Bus, take: bool) {
         let off = self.fetch16(bus) as i16;
         if take {
-            self.pc = (self.pc as i32 + off as i32 - 2) as u16;
+            // fetch16 already advanced PC past the 2-byte operand, so PC is now
+            // the address of the next instruction; the relative target is PC + off.
+            self.pc = (self.pc as i32 + off as i32) as u16;
             bus.add_cycles(1);
         }
     }
@@ -273,14 +275,15 @@ impl Cpu {
         let a = self.fetch16(bus) as u32;
         let base = (self.db as u32) << 16 | a;
         let eff = base.wrapping_add(self.x_val() as u32);
-        let cross = (eff >> 16) != (base >> 16) && self.db != 0;
+        // page-cross: the high byte of the 16-bit in-bank address changed
+        let cross = ((eff ^ base) & 0xFF00) != 0;
         (eff, cross)
     }
     fn am_abs_y(&mut self, bus: &mut Bus) -> (u32, bool) {
         let a = self.fetch16(bus) as u32;
         let base = (self.db as u32) << 16 | a;
         let eff = base.wrapping_add(self.y_val() as u32);
-        let cross = (eff >> 16) != (base >> 16) && self.db != 0;
+        let cross = ((eff ^ base) & 0xFF00) != 0;
         (eff, cross)
     }
     fn am_abs_long_x(&mut self, bus: &mut Bus) -> u32 {
@@ -315,7 +318,7 @@ impl Cpu {
         let hi = bus.read(ptr.wrapping_add(1) as u32) as u16;
         let base = lo | (hi << 8);
         let eff = ((self.db as u32) << 16 | base as u32).wrapping_add(self.y_val() as u32);
-        let cross = (eff >> 16) != (self.db as u32) && self.db != 0;
+        let cross = ((eff ^ base as u32) & 0xFF00) != 0;
         (eff, cross)
     }
     fn am_dp_ind_long(&mut self, bus: &mut Bus) -> u32 {
@@ -339,7 +342,7 @@ impl Cpu {
         let hi = bus.read(ptr.wrapping_add(1) as u32) as u16;
         let base = lo | (hi << 8);
         let eff = ((self.db as u32) << 16 | base as u32).wrapping_add(self.y_val() as u32);
-        let cross = (eff >> 16) != (self.db as u32) && self.db != 0;
+        let cross = ((eff ^ base as u32) & 0xFF00) != 0;
         (eff, cross)
     }
 
@@ -652,10 +655,12 @@ impl Cpu {
     }
 
     fn block_move(&mut self, bus: &mut Bus, mvp: bool) {
-        // operands: dst bank, src bank (both fetched in operand order)
+        // Operand order in the stream is dstbank, srcbank. A = count-1, X = source
+        // index, Y = destination index. Transfers A+1 bytes in one instruction,
+        // one byte per 7 master cycles, then leaves DB = dstbank.
         let dst = self.fetch8(bus);
         let src = self.fetch8(bus);
-        if self.a != 0xFFFF || self.x != 0xFFFF {
+        loop {
             let s = (src as u32) << 16 | self.x as u32;
             let d = (dst as u32) << 16 | self.y as u32;
             let v = bus.read(s);
@@ -667,9 +672,13 @@ impl Cpu {
                 self.x = self.x.wrapping_add(1);
                 self.y = self.y.wrapping_add(1);
             }
+            bus.add_cycles(7);
+            if self.a == 0 {
+                break; // A=0 meant this was the (A+1)th and final byte
+            }
             self.a = self.a.wrapping_sub(1);
         }
-        bus.add_cycles(7);
+        self.db = dst;
     }
 
     // -------------------------------------------------- interrupts
@@ -686,7 +695,7 @@ impl Cpu {
     fn do_nmi(&mut self, bus: &mut Bus) {
         bus.add_cycles(7);
         if self.e { self.push_emu(bus); self.push8(bus, self.p | FLAG_M | FLAG_X); }
-        else { self.push_native(bus); self.push8(bus, self.p | FLAG_M | FLAG_X); }
+        else { self.push_native(bus); self.push8(bus, self.p); }
         self.set_flag(FLAG_D, false);
         self.set_flag(FLAG_I, true);
         self.pc = bus.read16_reset(0xFFEA);
@@ -699,7 +708,7 @@ impl Cpu {
             self.push8(bus, (self.p | FLAG_M | FLAG_X) & !0x10 | if brk { 0x10 } else { 0 });
         } else {
             self.push_native(bus);
-            self.push8(bus, self.p | FLAG_M | FLAG_X);
+            self.push8(bus, self.p);
         }
         self.set_flag(FLAG_D, false);
         self.set_flag(FLAG_I, true);
@@ -709,7 +718,7 @@ impl Cpu {
     fn do_cop(&mut self, bus: &mut Bus) {
         bus.add_cycles(7);
         if self.e { self.push_emu(bus); self.push8(bus, self.p | FLAG_M | FLAG_X | 0x10); }
-        else { self.push_native(bus); self.push8(bus, self.p | FLAG_M | FLAG_X); }
+        else { self.push_native(bus); self.push8(bus, self.p); }
         self.set_flag(FLAG_D, false);
         self.set_flag(FLAG_I, true);
         self.pc = bus.read16_reset(0xFFF4);
@@ -717,18 +726,20 @@ impl Cpu {
     }
 
     fn sep(&mut self, m: u8) {
-        self.p |= m & 0xCF; // C,Z,I,D,M,X,N,V all settable
+        // SEP can set any flag bit, including M (0x20) and X (0x10).
+        self.p |= m;
         if self.e { self.p |= FLAG_M | FLAG_X; }
         if self.p & FLAG_X != 0 { self.x &= 0xFF; self.y &= 0xFF; }
     }
     fn rep(&mut self, m: u8) {
-        self.p &= !(m & 0xCF);
+        // REP can clear any flag bit, including M and X.
+        self.p &= !m;
         if self.e { self.p |= FLAG_M | FLAG_X; }
     }
     fn set_p_from(&mut self, v: u8) {
-        let mut p = v & !(FLAG_M | FLAG_X | 0x10);
-        if self.e { p |= FLAG_M | FLAG_X; }
-        self.p = p;
+        // In native mode PLP/RTI restore M and X from the stack; in emulation mode
+        // M and X are hardwired to 1.
+        self.p = if self.e { v | FLAG_M | FLAG_X } else { v };
     }
 
     // -------------------------------------------------- step
@@ -882,7 +893,7 @@ impl Cpu {
             // ===== Row 6 =====
             0x60 => { let a = self.pop16(bus); self.pc = a.wrapping_add(1); } // RTS
             0x61 => { let ea = self.am_dp_ind_x(bus); self.adc(bus, ea); }
-            0x62 => { let off = self.fetch16(bus) as i16; let a = (self.pc as i32 + off as i32 - 2) as u16; self.push16(bus, a); } // PER
+            0x62 => { let off = self.fetch16(bus) as i16; let a = (self.pc as i32 + off as i32) as u16; self.push16(bus, a); } // PER
             0x63 => { let ea = self.am_sr(bus); self.adc(bus, ea); }
             0x64 => { let ea = self.am_dp(bus); self.wr_m(bus, ea, 0); } // STZ dp
             0x65 => { let ea = self.am_dp(bus); self.adc(bus, ea); }

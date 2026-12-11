@@ -180,27 +180,23 @@ impl Apu {
         self.ram[0xF4 + idx] = v;
     }
 
-    // Run the SPC700 for `apu_cycles` cycles, then produce DSP samples.
+    // Run the SPC700 for `apu_cycles` cycles and produce DSP samples at 32 kHz
+    // (one sample per 32 SPC700 cycles). Samples are generated from elapsed
+    // cycles regardless of SPC700 progress, so audio is always present even while
+    // the boot handshake / incomplete SPC core is being exercised.
     pub fn run(&mut self, apu_cycles: u32) {
+        // Step the SPC700 (best effort).
         let mut remaining = apu_cycles;
         while remaining > 0 {
             let c = self.spc.step(&mut self.ram, &mut self.dsp, &mut self.ports);
             if c == 0 { break; }
             remaining = remaining.saturating_sub(c);
-            self.sample_div += c;
-            // DSP runs at 32000 Hz from the 1.024 MHz SPC700 clock = every 32 cycles.
-            while self.sample_div >= 32 {
-                self.sample_div -= 32;
-                self.dsp.generate(&mut self.ram, &mut self.output);
-            }
         }
-        // Fallback: if SPC700 not advancing (HLE boot), still produce samples so audio works.
-        if self.boot_hle {
-            self.sample_div += apu_cycles;
-            while self.sample_div >= 32 {
-                self.sample_div -= 32;
-                self.dsp.generate(&mut self.ram, &mut self.output);
-            }
+        // Generate DSP samples at the steady 32 kHz rate from elapsed cycles.
+        self.sample_div += apu_cycles;
+        while self.sample_div >= 32 {
+            self.sample_div -= 32;
+            self.dsp.generate(&mut self.ram, &mut self.output);
         }
     }
 

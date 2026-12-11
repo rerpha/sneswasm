@@ -22,6 +22,7 @@ const APU_CYCLES_PER_MASTER: u32 = 1; // simplified: run APU proportionally per 
 pub struct Snes {
     pub cpu: Cpu,
     pub bus: Bus,
+    apu_acc: u64,
 }
 
 impl Default for Snes {
@@ -32,7 +33,7 @@ impl Default for Snes {
 
 impl Snes {
     pub fn new() -> Self {
-        let mut snes = Snes { cpu: Cpu::new(), bus: Bus::new() };
+        let mut snes = Snes { cpu: Cpu::new(), bus: Bus::new(), apu_acc: 0 };
         snes.cpu.reset(&mut snes.bus);
         snes
     }
@@ -60,8 +61,9 @@ impl Snes {
 
     #[inline]
     pub fn step(&mut self) {
-        let c = self.run_instruction();
-        self.bus.add_cycles(c);
+        // run_instruction already accounts all elapsed cycles via the bus's
+        // read/write speed accounting, so we must NOT add them again here.
+        self.run_instruction();
     }
 
     /// Execute one CPU instruction, advancing the bus/PPU/APU by the elapsed
@@ -81,10 +83,13 @@ impl Snes {
                 self.bus.run_scanline(&mut self.cpu);
             }
         }
-        // Run the APU proportionally.
-        let apu_cycles = (elapsed as u64 * apu::APU_HZ as u64 / bus::MASTER_HZ) as u32;
+        // Run the APU proportionally, accumulating the fractional remainder so
+        // that short instructions still advance the ~1.024 MHz SPC700 over time.
+        self.apu_acc += elapsed as u64 * apu::APU_HZ as u64;
+        let apu_cycles = (self.apu_acc / bus::MASTER_HZ) as u32;
+        self.apu_acc %= bus::MASTER_HZ;
         if apu_cycles > 0 {
-            self.bus.apu.run(apu_cycles.max(1));
+            self.bus.apu.run(apu_cycles);
         }
         elapsed
     }
